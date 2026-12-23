@@ -1,0 +1,104 @@
+name: DELIVERY MASTER Season 2 build
+on:
+  workflow_dispatch:
+    inputs:
+      publish:
+        description: 'Publish signed APK (requires permanent Season 2 signing secret)'
+        type: boolean
+        default: false
+permissions:
+  contents: read
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+      - uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: '8.9'
+      - uses: android-actions/setup-android@v3
+      - name: Install SDK
+        run: sdkmanager 'platforms;android-35' 'build-tools;35.0.0'
+      - name: Locate project
+        run: |
+          if [ ! -f app/build.gradle.kts ]; then
+            if [ ! -f DELIVERY_MASTER_SEASON2/app/build.gradle.kts ]; then unzip -o DELIVERY_MASTER_SEASON2_2.0.0.zip; fi
+            echo "PROJECT=DELIVERY_MASTER_SEASON2" >> "$GITHUB_ENV"
+          else
+            echo "PROJECT=." >> "$GITHUB_ENV"
+          fi
+      - name: Test and build
+        env:
+          KAKAO_NATIVE_APP_KEY: ${{ secrets.KAKAO_NATIVE_APP_KEY }}
+        run: |
+          set -euo pipefail
+          for attempt in 1 2 3; do
+            if gradle -p "$PROJECT" -Dorg.gradle.internal.http.connectionTimeout=60000 -Dorg.gradle.internal.http.socketTimeout=120000 testDebugUnitTest assembleDebug assembleRelease 2>&1 | tee "$RUNNER_TEMP/build.log"; then exit 0; fi
+            if [ "$attempt" = 3 ] || ! grep -Eiq 'timed out|Connection reset|status code (429|502|503|504)' "$RUNNER_TEMP/build.log"; then exit 1; fi
+            sleep 30
+          done
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: Season2-test-report
+          path: |
+            **/build/test-results/testDebugUnitTest/
+            **/build/reports/tests/testDebugUnitTest/
+      - uses: actions/upload-artifact@v4
+        if: ${{ !inputs.publish }}
+        with:
+          name: Season2-debug-test-only
+          path: ${{ env.PROJECT }}/app/build/outputs/apk/debug/app-debug.apk
+          if-no-files-found: error
+      - name: Sign and verify release APK
+        if: ${{ inputs.publish }}
+        env:
+          SEASON2_SIGNING_BUNDLE: ${{ secrets.SEASON2_SIGNING_BUNDLE }}
+          KAKAO_NATIVE_APP_KEY: ${{ secrets.KAKAO_NATIVE_APP_KEY }}
+        run: |
+          python3 - <<'PY'
+          import os, json, base64, pathlib, tempfile, subprocess
+          if not os.environ.get('KAKAO_NATIVE_APP_KEY'): raise SystemExit('Kakao key missing')
+          bundle=json.loads(base64.b64decode(os.environ['SEASON2_SIGNING_BUNDLE'],validate=True))
+          pw=bundle['password']
+          print('::add-mask::'+pw,flush=True)
+          sdk=pathlib.Path(os.environ['ANDROID_HOME'])/'build-tools'/'35.0.0'
+          source=pathlib.Path(os.environ['PROJECT'])/'app/build/outputs/apk/release/app-release-unsigned.apk'
+          output=pathlib.Path('release/DELIVERY_MASTER_SEASON2.apk')
+          output.parent.mkdir(exist_ok=True)
+          with tempfile.TemporaryDirectory() as tmp:
+              key=pathlib.Path(tmp)/'season2.p12'
+              key.write_bytes(base64.b64decode(bundle['keystore'],validate=True))
+              key.chmod(0o600)
+              subprocess.run([str(sdk/'apksigner'),'sign','--ks',str(key),'--ks-type','PKCS12','--ks-key-alias',bundle.get('alias','deliverymaster'),'--ks-pass','env:DM_PASSWORD','--key-pass','env:DM_PASSWORD','--out',str(output),str(source)],check=True,env=dict(os.environ,DM_PASSWORD=pw))
+          subprocess.run([str(sdk/'apksigner'),'verify','--print-certs',str(output)],check=True)
+          badging=subprocess.check_output([str(sdk/'aapt'),'dump','badging',str(output)],text=True)
+          assert "package: name='com.deliverymaster.season2' versionCode='20000' versionName='2.0.0'" in badging
+          assert 'application-debuggable' not in badging
+          PY
+      - uses: actions/upload-artifact@v4
+        if: ${{ inputs.publish }}
+        with:
+          name: Season2-release-verified
+          path: release/DELIVERY_MASTER_SEASON2.apk
+          if-no-files-found: error
+  publish:
+    needs: build
+    if: ${{ inputs.publish && github.repository == 'yysfysd-gif/DELIVERY-MASTER-SEASON2' && github.ref == 'refs/heads/main' }}
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: Season2-release-verified
+          path: release
+      - name: Publish immutable version
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release create v2.0.0 release/DELIVERY_MASTER_SEASON2.apk --repo "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" --title "DELIVERY MASTER 2.0.0" --notes "시즌 2 독립 앱 · 초기 검증 버전"
